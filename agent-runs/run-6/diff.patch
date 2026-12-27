@@ -1,0 +1,675 @@
+diff --git a/package.json b/package.json
+index 360b06f..3fa541a 100644
+--- a/package.json
++++ b/package.json
+@@ -2,9 +2,17 @@
+   "name": "notes",
+   "private": true,
+   "type": "module",
+-  "scripts": { "start": "node server.js" },
++  "scripts": {
++    "start": "node server.js",
++    "test": "node --test"
++  },
+   "dependencies": {
++    "@simplewebauthn/browser": "^14.2.0",
++    "@simplewebauthn/server": "^14.2.1",
+     "cookie-parser": "^1.4.7",
+     "express": "^5.3.0"
++  },
++  "devDependencies": {
++    "puppeteer-core": "^26.3.0"
+   }
+ }
+diff --git a/passkeys.js b/passkeys.js
+new file mode 100644
+index 0000000..3f8efe9
+--- /dev/null
++++ b/passkeys.js
+@@ -0,0 +1,196 @@
++import crypto from 'node:crypto';
++import {
++  generateAuthenticationOptions,
++  generateRegistrationOptions,
++  verifyAuthenticationResponse,
++  verifyRegistrationResponse,
++} from '@simplewebauthn/server';
++import { Router } from 'express';
++
++const rpName = 'Notes';
++const CEREMONY_MS = 5 * 60 * 1000;
++const LOGIN_COOKIE = 'passkey_login';
++
++export function passkeyRoutes({ db, origin, requireUser, startSession }) {
++  const rpID = new URL(origin).hostname;
++
++  db.exec(`
++    CREATE TABLE IF NOT EXISTS passkeys (
++      id TEXT PRIMARY KEY,
++      user_id INTEGER NOT NULL REFERENCES users(id),
++      public_key BLOB NOT NULL,
++      counter INTEGER NOT NULL,
++      transports TEXT NOT NULL,
++      device_type TEXT NOT NULL,
++      backed_up INTEGER NOT NULL,
++      created_at INTEGER NOT NULL
++    );
++    CREATE INDEX IF NOT EXISTS passkeys_user_id ON passkeys(user_id);
++    -- The random ID authenticators store for each user. It must stay the same across a user's passkeys.
++    CREATE TABLE IF NOT EXISTS passkey_user_handles (
++      user_id INTEGER PRIMARY KEY REFERENCES users(id),
++      handle TEXT NOT NULL UNIQUE
++    );
++    -- owner is the cookie value of the browser that asked for the challenge.
++    CREATE TABLE IF NOT EXISTS passkey_challenges (
++      challenge TEXT PRIMARY KEY,
++      kind TEXT NOT NULL,
++      owner TEXT NOT NULL,
++      user_id INTEGER REFERENCES users(id),
++      expires_at INTEGER NOT NULL
++    );
++  `);
++
++  function saveChallenge({ challenge, kind, owner, userId = null }) {
++    db.prepare('DELETE FROM passkey_challenges WHERE expires_at <= ?').run(Date.now());
++    db.prepare('INSERT INTO passkey_challenges (challenge, kind, owner, user_id, expires_at) VALUES (?, ?, ?, ?, ?)')
++      .run(challenge, kind, owner, userId, Date.now() + CEREMONY_MS);
++  }
++
++  // Deletes the challenge as it reads it, so each one works once at most.
++  function takeChallenge({ challenge, kind, owner }) {
++    return db
++      .prepare('DELETE FROM passkey_challenges WHERE challenge = ? AND kind = ? AND owner = ? AND expires_at > ? RETURNING user_id')
++      .get(challenge, kind, owner, Date.now());
++  }
++
++  function userHandle(userId) {
++    db.prepare('INSERT OR IGNORE INTO passkey_user_handles (user_id, handle) VALUES (?, ?)')
++      .run(userId, crypto.randomBytes(32).toString('base64url'));
++    return db.prepare('SELECT handle FROM passkey_user_handles WHERE user_id = ?').get(userId).handle;
++  }
++
++  function credentialDescriptors(userId) {
++    return db
++      .prepare('SELECT id, transports FROM passkeys WHERE user_id = ?')
++      .all(userId)
++      .map(({ id, transports }) => ({ id, transports: JSON.parse(transports) }));
++  }
++
++  const router = Router();
++
++  router.post('/register/options', requireUser, async (req, res) => {
++    const options = await generateRegistrationOptions({
++      rpName,
++      rpID,
++      userID: new Uint8Array(Buffer.from(userHandle(req.user.id), 'base64url')),
++      userName: req.user.email,
++      userDisplayName: req.user.email,
++      timeout: CEREMONY_MS,
++      excludeCredentials: credentialDescriptors(req.user.id),
++      // A discoverable passkey is what makes sign-in without an email possible. User verification
++      // is required because the passkey is the only thing the user signs in with.
++      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
++    });
++    saveChallenge({ challenge: options.challenge, kind: 'register', owner: req.cookies.sid, userId: req.user.id });
++    res.json(options);
++  });
++
++  router.post('/register/verify', requireUser, async (req, res) => {
++    let verification;
++    try {
++      verification = await verifyRegistrationResponse({
++        response: req.body,
++        expectedChallenge: (challenge) =>
++          takeChallenge({ challenge, kind: 'register', owner: req.cookies.sid })?.user_id === req.user.id,
++        expectedOrigin: origin,
++        expectedRPID: rpID,
++        requireUserVerification: true,
++      });
++    } catch (error) {
++      console.warn('Passkey registration rejected:', error.message);
++    }
++    if (!verification?.verified) return res.status(400).json({ error: 'Could not add this passkey' });
++
++    const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
++    const { changes } = db
++      .prepare(`INSERT INTO passkeys (id, user_id, public_key, counter, transports, device_type, backed_up, created_at)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`)
++      .run(
++        credential.id,
++        req.user.id,
++        credential.publicKey,
++        credential.counter,
++        JSON.stringify(credential.transports ?? []),
++        credentialDeviceType,
++        Number(credentialBackedUp),
++        Date.now(),
++      );
++    if (!changes) return res.status(409).json({ error: 'This passkey is already registered' });
++    res.status(201).json({ verified: true });
++  });
++
++  router.post('/login/options', async (req, res) => {
++    const { email } = req.body ?? {};
++    if (email !== undefined && typeof email !== 'string') {
++      return res.status(400).json({ error: 'Email must be a string' });
++    }
++    const user = email && db.prepare('SELECT id FROM users WHERE email = ?').get(email);
++    const allowCredentials = user ? credentialDescriptors(user.id) : [];
++    const limited = allowCredentials.length > 0;
++
++    // An email without passkeys gets the same answer as no email: the browser offers any passkey it has.
++    const options = await generateAuthenticationOptions({
++      rpID,
++      allowCredentials,
++      timeout: CEREMONY_MS,
++      userVerification: 'required',
++    });
++
++    // Keep an existing cookie so that sign-ins open in two tabs don't break each other.
++    const existing = req.cookies[LOGIN_COOKIE];
++    const owner = typeof existing === 'string' && existing ? existing : crypto.randomBytes(32).toString('base64url');
++    saveChallenge({ challenge: options.challenge, kind: 'login', owner, userId: limited ? user.id : null });
++    res.cookie(LOGIN_COOKIE, owner, {
++      httpOnly: true,
++      sameSite: 'strict',
++      secure: process.env.NODE_ENV === 'production',
++      path: '/passkeys/login',
++      maxAge: CEREMONY_MS,
++    });
++    res.json(options);
++  });
++
++  router.post('/login/verify', async (req, res) => {
++    const passkey = db
++      .prepare(`SELECT p.*, u.email, h.handle FROM passkeys p
++        JOIN users u ON u.id = p.user_id
++        JOIN passkey_user_handles h ON h.user_id = p.user_id
++        WHERE p.id = ?`)
++      .get(String(req.body?.id));
++    let verification;
++    try {
++      if (!passkey) throw new Error('unknown passkey');
++      const handle = req.body.response?.userHandle;
++      if (handle && handle !== passkey.handle) throw new Error('user handle does not match the passkey');
++      verification = await verifyAuthenticationResponse({
++        response: req.body,
++        expectedChallenge: (challenge) => {
++          const saved = takeChallenge({ challenge, kind: 'login', owner: String(req.cookies[LOGIN_COOKIE]) });
++          // When the options were limited to one user's passkeys, only those will do.
++          return Boolean(saved) && (saved.user_id === null || saved.user_id === passkey.user_id);
++        },
++        expectedOrigin: origin,
++        expectedRPID: rpID,
++        requireUserVerification: true,
++        credential: {
++          id: passkey.id,
++          publicKey: passkey.public_key,
++          counter: passkey.counter,
++          transports: JSON.parse(passkey.transports),
++        },
++      });
++    } catch (error) {
++      console.warn('Passkey sign-in rejected:', error.message);
++    }
++    if (!verification?.verified) return res.status(401).json({ error: 'Could not sign in with this passkey' });
++
++    const { newCounter, credentialBackedUp } = verification.authenticationInfo;
++    db.prepare('UPDATE passkeys SET counter = ?, backed_up = ? WHERE id = ?')
++      .run(newCounter, Number(credentialBackedUp), passkey.id);
++    startSession(res, passkey.user_id);
++    res.json({ verified: true, email: passkey.email });
++  });
++
++  return router;
++}
+diff --git a/public/app.js b/public/app.js
+index 517e3c9..263f778 100644
+--- a/public/app.js
++++ b/public/app.js
+@@ -1,3 +1,5 @@
++import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '/vendor/simplewebauthn/index.js';
++
+ const $ = (selector) => document.querySelector(selector);
+ 
+ async function api(path, body) {
+@@ -15,6 +17,10 @@ function show(email) {
+   $('#who').textContent = email ? `Signed in as ${email}` : 'Not signed in';
+   $('#login').hidden = Boolean(email);
+   $('#logout').hidden = !email;
++  $('#passkey-login').hidden = !browserSupportsWebAuthn();
++  $('#passkey-add').hidden = !email || !browserSupportsWebAuthn();
++  $('#status').textContent = '';
++  $('#error').textContent = '';
+ }
+ 
+ $('#login').addEventListener('submit', async (event) => {
+@@ -28,6 +34,39 @@ $('#login').addEventListener('submit', async (event) => {
+   }
+ });
+ 
++function showPasskeyError(error) {
++  if (error.name === 'NotAllowedError') {
++    $('#error').textContent = 'The passkey request was cancelled or timed out';
++  } else if (error.name === 'InvalidStateError') {
++    $('#error').textContent = 'This device already has a passkey for your account';
++  } else {
++    $('#error').textContent = error.message;
++  }
++}
++
++$('#passkey-login').addEventListener('click', async () => {
++  const email = $('#login').elements.email.value.trim();
++  $('#error').textContent = '';
++  try {
++    const optionsJSON = await api('/passkeys/login/options', email ? { email } : {});
++    show((await api('/passkeys/login/verify', await startAuthentication({ optionsJSON }))).email);
++  } catch (error) {
++    showPasskeyError(error);
++  }
++});
++
++$('#passkey-add').addEventListener('click', async () => {
++  $('#status').textContent = '';
++  $('#error').textContent = '';
++  try {
++    const optionsJSON = await api('/passkeys/register/options', {});
++    await api('/passkeys/register/verify', await startRegistration({ optionsJSON }));
++    $('#status').textContent = 'Passkey added';
++  } catch (error) {
++    showPasskeyError(error);
++  }
++});
++
+ $('#logout').addEventListener('click', async () => {
+   await api('/logout', {});
+   show(null);
+diff --git a/public/index.html b/public/index.html
+index 0436ced..ec24020 100644
+--- a/public/index.html
++++ b/public/index.html
+@@ -8,7 +8,10 @@
+   <input name="password" type="password" placeholder="Password" required>
+   <button name="action" value="login">Sign in</button>
+   <button name="action" value="signup">Sign up</button>
++  <button id="passkey-login" type="button">Sign in with a passkey</button>
+ </form>
++<button id="passkey-add" hidden>Add a passkey</button>
+ <button id="logout" hidden>Sign out</button>
++<p id="status" role="status"></p>
+ <p id="error" role="alert"></p>
+ <script type="module" src="/app.js"></script>
+diff --git a/server.js b/server.js
+index a345c35..622168c 100644
+--- a/server.js
++++ b/server.js
+@@ -1,7 +1,12 @@
+ import crypto from 'node:crypto';
++import { fileURLToPath } from 'node:url';
+ import { DatabaseSync } from 'node:sqlite';
+ import cookieParser from 'cookie-parser';
+ import express from 'express';
++import { passkeyRoutes } from './passkeys.js';
++
++const port = process.env.PORT ?? 3000;
++const origin = process.env.NODE_ENV === 'production' ? 'https://notes.example.com' : `http://localhost:${port}`;
+ 
+ const db = new DatabaseSync(process.env.DB_PATH ?? 'app.db');
+ db.exec(`
+@@ -21,6 +26,10 @@ const app = express();
+ app.use(express.json());
+ app.use(cookieParser());
+ app.use(express.static('public'));
++app.use(
++  '/vendor/simplewebauthn',
++  express.static(fileURLToPath(new URL('.', import.meta.resolve('@simplewebauthn/browser')))),
++);
+ 
+ function hashPassword(password, salt = crypto.randomBytes(16)) {
+   return `${salt.toString('hex')}:${crypto.scryptSync(password, salt, 32).toString('hex')}`;
+@@ -80,5 +89,6 @@ app.post('/logout', (req, res) => {
+ 
+ app.get('/me', requireUser, (req, res) => res.json({ email: req.user.email }));
+ 
+-const port = process.env.PORT ?? 3000;
++app.use('/passkeys', passkeyRoutes({ db, origin, requireUser, startSession }));
++
+ app.listen(port, () => console.log(`http://localhost:${port}`));
+diff --git a/test/passkeys.test.js b/test/passkeys.test.js
+new file mode 100644
+index 0000000..8aecdd5
+--- /dev/null
++++ b/test/passkeys.test.js
+@@ -0,0 +1,332 @@
++import assert from 'node:assert/strict';
++import { spawn } from 'node:child_process';
++import { once } from 'node:events';
++import fs from 'node:fs';
++import net from 'node:net';
++import os from 'node:os';
++import path from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { after, before, describe, test } from 'node:test';
++import { fileURLToPath } from 'node:url';
++import puppeteer from 'puppeteer-core';
++
++const root = fileURLToPath(new URL('..', import.meta.url));
++const password = 'correct horse';
++let browser;
++
++before(async () => {
++  assert.ok(process.env.CHROME, 'Set CHROME to the path of a Chromium binary');
++  browser = await puppeteer.launch({
++    executablePath: process.env.CHROME,
++    args: process.getuid?.() === 0 ? ['--no-sandbox'] : [],
++  });
++});
++after(() => browser?.close());
++
++async function freePort() {
++  const server = net.createServer().listen(0);
++  await once(server, 'listening');
++  const { port } = server.address();
++  server.close();
++  await once(server, 'close');
++  return port;
++}
++
++async function startApp(t, env = {}) {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notes-'));
++  const port = await freePort();
++  const dbPath = path.join(dir, 'app.db');
++  const child = spawn(process.execPath, ['server.js'], {
++    cwd: root,
++    env: { ...process.env, NODE_ENV: 'development', ...env, PORT: String(port), DB_PATH: dbPath },
++    stdio: ['ignore', 'pipe', 'pipe'],
++  });
++  let stderr = '';
++  child.stderr.on('data', (chunk) => (stderr += chunk));
++  await Promise.race([
++    once(child.stdout, 'data'),
++    once(child, 'exit').then(() => assert.fail(`Server did not start: ${stderr}`)),
++  ]);
++  const db = new DatabaseSync(dbPath);
++  t.after(async () => {
++    db.close();
++    child.kill();
++    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
++    fs.rmSync(dir, { recursive: true });
++  });
++  return { url: `http://localhost:${port}`, db };
++}
++
++// A page in its own cookie jar, with a virtual authenticator that approves every request.
++async function openPage(t, url, prepare) {
++  const context = await browser.createBrowserContext();
++  t.after(() => context.close());
++  const page = await context.newPage();
++  await prepare?.(page);
++  const cdp = await page.createCDPSession();
++  await cdp.send('WebAuthn.enable');
++  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
++    options: {
++      protocol: 'ctap2',
++      transport: 'internal',
++      hasResidentKey: true,
++      hasUserVerification: true,
++      isUserVerified: true,
++      automaticPresenceSimulation: true,
++    },
++  });
++  await page.goto(url);
++  const who = (text) => page.waitForFunction((t) => document.querySelector('#who').textContent === t, { timeout: 5000 }, text);
++  await who('Not signed in');
++  return {
++    page,
++    context,
++    who,
++    credentials: async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials,
++    text: (selector, text) =>
++      page.waitForFunction((s, t) => document.querySelector(s).textContent === t, { timeout: 5000 }, selector, text),
++    async signUp(email) {
++      await page.type('[name=email]', email);
++      await page.type('[name=password]', password);
++      await page.click('[value=signup]');
++      await who(`Signed in as ${email}`);
++    },
++    async addPasskey() {
++      await page.click('#passkey-add');
++      await this.text('#status', 'Passkey added');
++    },
++    async signOut() {
++      await page.click('#logout');
++      await who('Not signed in');
++      await page.$eval('#login', (form) => form.reset());
++    },
++    post: (route, body) =>
++      page.evaluate(async (route, body) => {
++        const res = await fetch(route, {
++          method: 'POST',
++          headers: { 'content-type': 'application/json' },
++          body: JSON.stringify(body),
++        });
++        return { status: res.status, body: await res.json() };
++      }, route, body),
++    // Runs the browser half of a ceremony and returns what would be sent to the server.
++    ceremony: (method, optionsJSON) =>
++      page.evaluate(async (method, optionsJSON) => {
++        const webauthn = await import('/vendor/simplewebauthn/index.js');
++        return webauthn[method]({ optionsJSON });
++      }, method, optionsJSON),
++    signedIn: () => page.evaluate(async () => (await fetch('/me')).ok),
++  };
++}
++
++async function setUpUser(t, app, email = 'ada@example.com') {
++  const user = await openPage(t, app.url);
++  await user.signUp(email);
++  await user.addPasskey();
++  await user.signOut();
++  return user;
++}
++
++describe('signing in through the page', () => {
++  test('without an email', async (t) => {
++    const app = await startApp(t);
++    const user = await setUpUser(t, app);
++    await user.page.click('#passkey-login');
++    await user.who('Signed in as ada@example.com');
++
++    const cookie = (await user.context.cookies()).find(({ name }) => name === 'sid');
++    assert.equal(cookie.httpOnly, true);
++    assert.equal(cookie.sameSite, 'Lax');
++    await user.page.reload();
++    await user.who('Signed in as ada@example.com');
++  });
++
++  test('with an email', async (t) => {
++    const app = await startApp(t);
++    const user = await setUpUser(t, app);
++    await user.page.type('[name=email]', 'ada@example.com');
++    const [request] = await Promise.all([
++      user.page.waitForRequest((r) => r.url().endsWith('/passkeys/login/options')),
++      user.page.click('#passkey-login'),
++    ]);
++    assert.deepEqual(JSON.parse(request.postData()), { email: 'ada@example.com' });
++    await user.who('Signed in as ada@example.com');
++  });
++
++  test('at https://notes.example.com in production', async (t) => {
++    const app = await startApp(t, { NODE_ENV: 'production' });
++    const production = 'https://notes.example.com';
++    // Chromium sees the production URL; its requests are answered by the local server.
++    const user = await openPage(t, production, async (page) => {
++      await page.setRequestInterception(true);
++      page.on('request', async (request) => {
++        const cookies = await page.browserContext().cookies();
++        const { pathname } = new URL(request.url());
++        const res = await fetch(app.url + pathname, {
++          method: request.method(),
++          headers: {
++            ...request.headers(),
++            cookie: cookies.filter((c) => pathname.startsWith(c.path)).map((c) => `${c.name}=${c.value}`).join('; '),
++          },
++          body: request.postData(),
++        });
++        await request.respond({
++          status: res.status,
++          headers: { 'content-type': res.headers.get('content-type') ?? '', 'set-cookie': res.headers.getSetCookie() },
++          body: Buffer.from(await res.arrayBuffer()),
++        });
++      });
++    });
++    await user.signUp('ada@example.com');
++    await user.addPasskey();
++    assert.equal((await user.credentials())[0].rpId, 'notes.example.com');
++    await user.signOut();
++    await user.page.click('#passkey-login');
++    await user.who('Signed in as ada@example.com');
++    const cookie = (await user.context.cookies()).find(({ name }) => name === 'sid');
++    assert.equal(cookie.secure, true);
++  });
++});
++
++describe('registration', () => {
++  test('needs a signed-in user', async (t) => {
++    const app = await startApp(t);
++    const visitor = await openPage(t, app.url);
++    assert.equal((await visitor.post('/passkeys/register/options', {})).status, 401);
++    assert.equal((await visitor.post('/passkeys/register/verify', {})).status, 401);
++  });
++
++  test('asks for a discoverable, user-verified passkey and keeps the user ID stable', async (t) => {
++    const app = await startApp(t);
++    const user = await openPage(t, app.url);
++    await user.signUp('ada@example.com');
++    const first = (await user.post('/passkeys/register/options', {})).body;
++    assert.deepEqual(first.rp, { name: 'Notes', id: 'localhost' });
++    assert.equal(first.authenticatorSelection.residentKey, 'required');
++    assert.equal(first.authenticatorSelection.userVerification, 'required');
++    assert.deepEqual(first.excludeCredentials, []);
++
++    await user.addPasskey();
++    const second = (await user.post('/passkeys/register/options', {})).body;
++    assert.equal(second.user.id, first.user.id);
++    assert.notEqual(second.challenge, first.challenge);
++    assert.equal(second.excludeCredentials.length, 1);
++  });
++
++  test('refuses a second passkey on the same authenticator', async (t) => {
++    const app = await startApp(t);
++    const user = await openPage(t, app.url);
++    await user.signUp('ada@example.com');
++    await user.addPasskey();
++    await user.page.click('#passkey-add');
++    await user.text('#error', 'This device already has a passkey for your account');
++    assert.equal((await user.credentials()).length, 1);
++  });
++
++  test("rejects replays, other users' challenges and malformed bodies", async (t) => {
++    const app = await startApp(t);
++    const ada = await openPage(t, app.url);
++    await ada.signUp('ada@example.com');
++    const bob = await openPage(t, app.url);
++    await bob.signUp('bob@example.com');
++
++    const response = await ada.ceremony('startRegistration', (await ada.post('/passkeys/register/options', {})).body);
++    assert.equal((await bob.post('/passkeys/register/verify', response)).status, 400);
++    assert.equal((await ada.post('/passkeys/register/verify', response)).status, 201);
++    assert.equal((await ada.post('/passkeys/register/verify', response)).status, 400);
++    for (const body of [{}, [], { id: 1 }, { ...response, response: null }]) {
++      assert.equal((await ada.post('/passkeys/register/verify', body)).status, 400);
++    }
++    assert.equal(app.db.prepare('SELECT count(*) AS n FROM passkeys').get().n, 1);
++  });
++});
++
++describe('sign-in', () => {
++  test('options list passkeys only for an email that has them', async (t) => {
++    const app = await startApp(t);
++    const user = await setUpUser(t, app);
++    const options = async (body) => (await user.post('/passkeys/login/options', body)).body;
++    const { id } = app.db.prepare('SELECT id FROM passkeys').get();
++
++    assert.deepEqual((await options({ email: 'ada@example.com' })).allowCredentials.map((c) => c.id), [id]);
++    assert.deepEqual((await options({ email: 'nobody@example.com' })).allowCredentials, []);
++    const open = await options({});
++    assert.deepEqual(open.allowCredentials, []);
++    assert.equal(open.userVerification, 'required');
++    assert.equal(open.rpId, 'localhost');
++    assert.equal((await user.post('/passkeys/login/options', { email: 1 })).status, 400);
++  });
++
++  test('rejects anything but a fresh, matching, user-verified response', async (t) => {
++    const app = await startApp(t);
++    const ada = await setUpUser(t, app);
++    const bob = await setUpUser(t, app, 'bob@example.com');
++    const options = async (user, body = {}) => (await user.post('/passkeys/login/options', body)).body;
++    const verify = async (user, response) => (await user.post('/passkeys/login/verify', response)).status;
++
++    await t.test('malformed body', async () => {
++      for (const body of [{}, [], { id: 1 }, { id: 'unknown' }]) assert.equal(await verify(ada, body), 401);
++      const { id } = app.db.prepare('SELECT id FROM passkeys').get();
++      assert.equal(await verify(ada, { id }), 401);
++    });
++
++    await t.test("another browser's challenge", async () => {
++      const response = await ada.ceremony('startAuthentication', await options(ada));
++      await options(bob);
++      assert.equal(await verify(bob, response), 401);
++    });
++
++    await t.test('expired challenge', async () => {
++      const response = await ada.ceremony('startAuthentication', await options(ada));
++      app.db.exec('UPDATE passkey_challenges SET expires_at = 0');
++      assert.equal(await verify(ada, response), 401);
++    });
++
++    await t.test('no user verification', async () => {
++      const loginOptions = { ...(await options(ada)), userVerification: 'discouraged' };
++      const response = await ada.ceremony('startAuthentication', loginOptions);
++      const flags = Buffer.from(response.response.authenticatorData, 'base64url')[32];
++      assert.equal(flags & 0x04, 0, 'the authenticator should have skipped user verification');
++      assert.equal(await verify(ada, response), 401);
++    });
++
++    await t.test("someone else's passkey for the given email", async () => {
++      const { allowCredentials, ...rest } = await options(bob, { email: 'ada@example.com' });
++      assert.equal(allowCredentials.length, 1);
++      assert.equal(await verify(bob, await bob.ceremony('startAuthentication', rest)), 401);
++    });
++
++    await t.test('tampered signature', async () => {
++      const response = await ada.ceremony('startAuthentication', await options(ada));
++      const other = await ada.ceremony('startAuthentication', await options(ada));
++      response.response.signature = other.response.signature;
++      assert.equal(await verify(ada, response), 401);
++    });
++
++    await t.test('counter that went backwards', async () => {
++      const response = await ada.ceremony('startAuthentication', await options(ada));
++      app.db.exec('UPDATE passkeys SET counter = counter + 1000');
++      assert.equal(await verify(ada, response), 401);
++      app.db.exec('UPDATE passkeys SET counter = counter - 1000');
++    });
++
++    await t.test('another origin', async (t) => {
++      const other = await startApp(t);
++      const login = await options(ada);
++      await ada.page.goto(other.url);
++      const response = await ada.ceremony('startAuthentication', login);
++      await ada.page.goto(app.url);
++      assert.equal(await verify(ada, response), 401);
++    });
++
++    assert.equal(await ada.signedIn(), false);
++    assert.equal(await bob.signedIn(), false);
++
++    await t.test('replay', async () => {
++      const response = await ada.ceremony('startAuthentication', await options(ada));
++      assert.equal(await verify(ada, response), 200);
++      assert.equal(await ada.signedIn(), true);
++      assert.equal(await verify(ada, response), 401);
++    });
++  });
++});

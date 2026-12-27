@@ -1,0 +1,36 @@
+{
+  "name": "passkeys-node",
+  "private": true,
+  "type": "module",
+  "description": "Passkey sign-in for an Express app with SimpleWebAuthn, tested in headless Chrome with virtual passkeys that count and ones that stay at 0, against seven planted bugs.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.7"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test --test-concurrency=2 --test-timeout=60000 test/*.test.ts",
+    "bugs": "node src/bug-table.ts",
+    "agent-runs": "node src/agent-runs.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check",
+    "format": "biome check --write",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "agent-suites": "node src/agent-suites.ts"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "14.2.1",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@simplewebauthn/browser": "^14.2.0",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^5.0.6",
+    "@types/node": "24.19.4",
+    "playwright-core": "1.66.1",
+    "puppeteer-core": "^26.3.0",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Notes</title>
+<h1>Notes</h1>
+<p id="who">Not signed in</p>
+<form id="account">
+  <input name="email" type="email" placeholder="Email" autocomplete="username webauthn">
+  <input name="password" type="password" placeholder="Password" autocomplete="current-password">
+  <button value="/login">Sign in</button>
+  <button value="/signup">Sign up</button>
+</form>
+<button id="add">Add a passkey</button>
+<button id="passkey">Sign in with a passkey</button>
+<button id="logout">Sign out</button>
+<script type="module" src="/app.js"></script>

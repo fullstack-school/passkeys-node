@@ -1,0 +1,11 @@
+run  planted bug                  the agent's own tests
+4    as written                   11 of 11 pass
+4    sign-in challenge reusable   10 of 11 pass
+       ✖ rejects replayed, expired, borrowed and tampered sign-ins
+4    counter must go up           11 of 11 pass
+5    as written                   13 of 13 pass
+5    sign-in challenge reusable   13 of 13 pass
+5    counter must go up           13 of 13 pass
+6    as written                   18 of 18 pass
+6    sign-in challenge reusable   18 of 18 pass
+6    counter must go up           18 of 18 pass

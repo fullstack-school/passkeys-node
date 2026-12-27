@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Notes</title>
+<h1>Notes</h1>
+<p id="who">Not signed in</p>
+<form id="login">
+  <input name="email" type="email" placeholder="Email" required>
+  <input name="password" type="password" placeholder="Password" required>
+  <button name="action" value="login">Sign in</button>
+  <button name="action" value="signup">Sign up</button>
+  <button type="button" id="passkey-login">Sign in with a passkey</button>
+</form>
+<button id="passkey-add" hidden>Add a passkey</button>
+<button id="logout" hidden>Sign out</button>
+<p id="status" role="status"></p>
+<p id="error" role="alert"></p>
+<script type="module" src="/app.js"></script>
