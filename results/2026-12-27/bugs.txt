@@ -1,0 +1,10 @@
+planted bug                             counting  synced  playwright
+none                                    green     green   green
+challenge can be used again             green     red     green
+challenge taken from the request        red       red     red
+origin taken from the request           red       red     red
+user taken from the email               red       red     red
+counter must go up                      green     red     green
+verification required, never asked for  red       red     green
+RP ID of another domain                 red       red     green
+caught                                  5/7       7/7     3/7

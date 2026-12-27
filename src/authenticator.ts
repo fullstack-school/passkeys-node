@@ -69,17 +69,20 @@ async function neverCount(
   authenticatorId: string,
   page: Page,
 ) {
-  // Sign-in: -1 takes the counter away, so each assertion reports 0.
-  chrome.on('WebAuthn.credentialAdded', ({ credential }) =>
-    chrome.send('WebAuthn.setCredentialProperties', {
-      authenticatorId,
-      credentialId: credential.credentialId,
-      signCount: -1,
-    } as never),
-  );
-  // Registration: Chrome still reports 1. With attestation "none" nothing
-  // signs that number, so the test can write 0 over it.
   await page.route('**/passkeys/register/verify', async (route) => {
+    // Sign-in: -1 takes the counter away, so each one reports 0.
+    const { credentials } = await chrome.send('WebAuthn.getCredentials', {
+      authenticatorId,
+    });
+    for (const { credentialId } of credentials) {
+      await chrome.send('WebAuthn.setCredentialProperties', {
+        authenticatorId,
+        credentialId,
+        signCount: -1,
+      } as never);
+    }
+    // Registration: Chrome has already reported 1. With attestation "none"
+    // nothing signs that number, so the test can write 0 over it.
     const body = route.request().postDataJSON();
     const bytes = Buffer.from(body.response.attestationObject, 'base64url');
     const rpIdHash = crypto.hash('sha256', 'localhost', 'buffer');

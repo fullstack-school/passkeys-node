@@ -1,0 +1,24 @@
+▶ with a counting passkey
+  ✔ signs in twice
+  ✔ a replayed sign-in is refused
+  ✔ a sign-in made for another browser is refused
+  ✔ a sign-in from another origin is refused
+  ✔ nobody signs in to another user's account
+  ✔ a device with no fingerprint or PIN signs in
+✔ with a counting passkey
+▶ with a synced passkey
+  ✔ signs in twice
+  ✔ a replayed sign-in is refused
+  ✔ a sign-in made for another browser is refused
+  ✔ a sign-in from another origin is refused
+  ✔ nobody signs in to another user's account
+  ✔ a device with no fingerprint or PIN signs in
+✔ with a synced passkey
+✔ the buttons on the page work
+ℹ tests 13
+ℹ suites 2
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0

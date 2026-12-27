@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import type { Browser } from 'playwright-core';
 import { type Kind, launch, openPage } from '../src/authenticator.ts';
+import { post, register, sign } from '../src/checks.ts';
 import { startServer } from '../src/server.ts';
 
 let browser: Browser;
@@ -60,8 +61,18 @@ test("Playwright's counts 0, 1, 2", async () => {
 });
 
 test('signCount -1 makes every sign-in report 0', async () => {
-  // The 1 at registration is what neverCount() rewrites on its way out.
-  assert.deepEqual(await counters('synced', 'localhost'), [1, 0, 0]);
+  const page = await openPage(browser, app.origin, 'synced');
+  await register(page, 'ada');
+  const seen: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const { text } = await post(page, '/passkeys/login/options');
+    const { response } = await sign(page, JSON.parse(text));
+    const data =
+      'authenticatorData' in response && response.authenticatorData;
+    seen.push(Buffer.from(String(data), 'base64url').readUInt32BE(33));
+  }
+  assert.deepEqual(seen, [0, 0, 0]);
+  await page.context().close();
 });
 
 test('Chrome refuses an RP ID of another domain', async () => {
